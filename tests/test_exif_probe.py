@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import _support  # noqa: F401
 
 from guicang import exif, probe as probe_mod
+from guicang.probe import probe_file
 from guicang.demo import write_photo, write_srt, write_video
 
 
@@ -59,6 +60,40 @@ class Mp4Tests(unittest.TestCase):
             when = datetime(2024, 5, 18, 5, 30, 0)
             write_video(path, when)
             self.assertEqual(exif.read_mp4_meta(path)["datetime"], when)
+
+    def test_utc_in_container_loses_to_local_filename(self) -> None:
+        """实测 DJI：容器里是 UTC，文件名是当地时间。同一分钟、差整小时。
+
+        不这么判，凌晨 5 点拍的会被算成前一天晚上 9 点，落到上一个周期里。
+        """
+        with _support.TempDir() as base:
+            local = datetime(2026, 7, 22, 5, 6, 34)
+            path = base / "DJI_20260722050634_0270_D.MP4"
+            write_video(path, local - timedelta(hours=8))   # 容器里写 UTC
+            probe = probe_file(path)
+            self.assertEqual(probe.captured_at, local)
+            self.assertEqual(probe.captured_source, "filename")
+            self.assertTrue(any("UTC" in note for note in probe.notes), probe.notes)
+
+    def test_filename_rule_tolerates_one_second_rounding(self) -> None:
+        """mvhd 的秒是取整的，实测同一段素材会比文件名差 1 秒，不能因此判成两个时间。"""
+        with _support.TempDir() as base:
+            local = datetime(2026, 7, 22, 5, 6, 34)
+            path = base / "DJI_20260722050634_0270_D.MP4"
+            write_video(path, local - timedelta(hours=8) - timedelta(seconds=1))
+            probe = probe_file(path)
+            self.assertEqual(probe.captured_at, local)
+            self.assertEqual(probe.captured_source, "filename")
+
+    def test_two_clocks_that_both_look_local_keep_the_container(self) -> None:
+        """差得不是整小时，就别自作聪明——容器里的时间更可信。"""
+        with _support.TempDir() as base:
+            stamp = datetime(2026, 7, 22, 5, 6, 34)
+            path = base / "DJI_20260722050634_0270_D.MP4"
+            write_video(path, stamp.replace(minute=17))
+            probe = probe_file(path)
+            self.assertEqual(probe.captured_source, "quicktime")
+            self.assertEqual(probe.captured_at, stamp.replace(minute=17))
 
 
 class SrtTests(unittest.TestCase):

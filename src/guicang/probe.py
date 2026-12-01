@@ -42,6 +42,24 @@ def _from_filename(name: str) -> datetime | None:
     return None
 
 
+def _whole_hour_offset(a: datetime, b: datetime | None) -> int:
+    """两个时间是不是「同分同秒、只差整小时」？是就返回小时差，否则 0。
+
+    这用来识别「容器写 UTC、文件名写当地时间」的机器（实测 DJI 就是这样）。
+    差 0 小时说明两边一致，不需要特别处理。
+    """
+    if b is None:
+        return 0
+    if a.minute != b.minute:
+        return 0
+    delta = (a - b).total_seconds()
+    hours = round(delta / 3600)
+    # 容 2 秒误差：mvhd 的秒是取整的，实测同一段素材会差 1 秒。
+    if 0 < abs(hours) <= 14 and abs(delta - hours * 3600) <= 2:
+        return hours
+    return 0
+
+
 def _ffprobe_meta(path: Path) -> dict:
     """装了 ffprobe 就用它补时长与旋转；没有就跳过，绝不因此失败。"""
     if not _FFPROBE:
@@ -130,10 +148,22 @@ def probe_file(path: Path | str, *, root: Path | str | None = None) -> Probe:
                 probe.notes.append(f"高度为相对起飞点 {probe.alt:.1f}m")
 
     captured = meta.get("datetime")
+    filename_stamp = _from_filename(path.stem)
     if isinstance(captured, datetime):
         probe.captured_at = captured
         probe.captured_source = "exif" if kind == "photo" else "quicktime"
         probe.captured_conf = 0.97
+        # 有些机器（实测 DJI）把 mvhd 里的创建时间写成 UTC，文件名里却是当地时间：
+        # 同一分钟同一秒，差的只是整小时。这时候信文件名——它是机器按本地时间打的，
+        # 而且用户看到的也是它。不这么判，早上 5 点拍的会落到前一天晚上 9 点。
+        offset = _whole_hour_offset(captured, filename_stamp)
+        if offset:
+            probe.captured_at = filename_stamp
+            probe.captured_source = "filename"
+            probe.captured_conf = 0.95
+            probe.notes.append(
+                f"容器里是 UTC，文件名是当地时间（差 {offset:+d} 小时），时间取自文件名"
+            )
 
     if probe.captured_at is None:
         stamp = _from_filename(path.stem)
